@@ -352,6 +352,7 @@ async def process_business_message(
         return
 
     report: str
+    report_markup: dict[str, Any] | None = None
     if command == "ayuda" and not args:
         report = HELP_TEXT
     elif command == "id" and not args:
@@ -362,8 +363,15 @@ async def process_business_message(
             customer_id,
             name,
             username,
-            '<a href="tg://user?id=' + str(customer_id) + '">Intentar abrir perfil</a>',
         )
+        profile_url = (
+            f"https://t.me/{username[1:]}"
+            if username.startswith("@")
+            else f"tg://user?id={customer_id}"
+        )
+        report_markup = {
+            "inline_keyboard": [[{"text": "Abrir perfil", "url": profile_url}]]
+        }
     elif command == "ban" and not args:
         channel_id = CHANNEL_ID
         if not channel_id:
@@ -433,7 +441,7 @@ async def process_business_message(
     except APIError as error:
         report += f"\n\n<b>Aviso:</b> no se pudo borrar el comando: {html.escape(str(error))}"
 
-    await send_report(client, report)
+    await send_report(client, report, reply_markup=report_markup)
     logger.info("Report for Business command /%s sent to the report group.", command)
 
 
