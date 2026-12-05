@@ -34,10 +34,18 @@ if not ADMIN_TELEGRAM_IDS:
 if not SUPABASE_URL or not SUPABASE_API_KEY:
     raise RuntimeError("Faltan SUPABASE_URL o SUPABASE_SECRET_KEY.")
 
+
+class TokenRedactingFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        return super().format(record).replace(BOT_TOKEN, "[REDACTED]")
+
+
 logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     level=logging.INFO,
 )
+for handler in logging.getLogger().handlers:
+    handler.setFormatter(TokenRedactingFormatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
 logger = logging.getLogger("cryptosniffer-business-bot")
 
 TELEGRAM_API_URL = f"https://api.telegram.org/bot{BOT_TOKEN}"
