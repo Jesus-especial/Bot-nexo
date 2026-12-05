@@ -20,6 +20,10 @@ ADMIN_TELEGRAM_IDS = {
 }
 CHANNEL_ID = os.getenv("CHANNEL_ID", "").strip()
 DELETE_BUSINESS_COMMANDS = os.getenv("DELETE_BUSINESS_COMMANDS", "true").lower() == "true"
+AFFILIATES_SETTING = os.getenv("AFFILIATES_ENABLED", "false").strip().lower()
+if AFFILIATES_SETTING not in ("true", "false"):
+    raise RuntimeError("AFFILIATES_ENABLED debe ser true o false.")
+AFFILIATES_ENABLED = AFFILIATES_SETTING == "true"
 
 if not BOT_TOKEN:
     raise RuntimeError("Falta la variable TELEGRAM_BOT_TOKEN.")
@@ -37,7 +41,10 @@ logging.basicConfig(
 logger = logging.getLogger("cryptosniffer-business-bot")
 
 TELEGRAM_API_URL = f"https://api.telegram.org/bot{BOT_TOKEN}"
-SUPABASE_RPC_URL = f"{SUPABASE_URL}/rest/v1/rpc/admin_manage_customer"
+SUPABASE_RPC_URL = (
+    f"{SUPABASE_URL}/rest/v1/rpc/"
+    + ("admin_manage_customer_once" if AFFILIATES_ENABLED else "admin_manage_customer")
+)
 POLL_SECONDS = 25
 POLL_RETRY_SECONDS = 3
 
@@ -58,6 +65,10 @@ HELP_TEXT = (
 
 
 class APIError(RuntimeError):
+    pass
+
+
+class AffiliateRPCError(RuntimeError):
     pass
 
 
@@ -123,6 +134,7 @@ async def supabase_action(
     plan: str | None = None,
     mode: str | None = None,
     payment_ref: str | None = None,
+    update_id: int | None = None,
 ) -> dict[str, Any]:
     payload = {
         "p_action": action,
@@ -134,6 +146,10 @@ async def supabase_action(
         "p_mode": mode,
         "p_payment_ref": payment_ref,
     }
+    if AFFILIATES_ENABLED:
+        if not isinstance(update_id, int) or update_id < 0:
+            raise AffiliateRPCError("Falta el identificador de actualización de Telegram.")
+        payload["p_update_id"] = update_id
     response = await client.post(
         SUPABASE_RPC_URL,
         headers=supabase_auth_headers(),
@@ -142,9 +158,15 @@ async def supabase_action(
     try:
         result = response.json()
     except ValueError as error:
+        if AFFILIATES_ENABLED:
+            raise AffiliateRPCError("Supabase devolvió una respuesta inválida.") from error
         raise APIError(f"Supabase devolvió una respuesta inválida ({response.status_code}).") from error
 
     if not response.is_success:
+        if AFFILIATES_ENABLED:
+            raise AffiliateRPCError(
+                f"No se pudo confirmar la operación en Supabase (HTTP {response.status_code})."
+            )
         if isinstance(result, dict):
             message = result.get("message") or result.get("hint") or "Error de Supabase."
         else:
@@ -152,9 +174,13 @@ async def supabase_action(
         raise APIError(str(message))
 
     if isinstance(result, list) and result and isinstance(result[0], dict):
-        return result[0]
+        result = result[0]
     if isinstance(result, dict):
+        if AFFILIATES_ENABLED and not isinstance(result.get("status"), str):
+            raise AffiliateRPCError("Supabase no confirmó el resultado de la operación.")
         return result
+    if AFFILIATES_ENABLED:
+        raise AffiliateRPCError("Supabase no confirmó el resultado de la operación.")
     return {"result": result}
 
 
@@ -425,6 +451,7 @@ async def process_business_message(
                 plan=values.get("plan"),
                 mode=values.get("mode"),
                 payment_ref=values.get("payment_ref"),
+                update_id=update.get("update_id"),
             )
             report = (
                 f"{result_description(action, result)}\n\n"
@@ -470,7 +497,7 @@ async def run() -> None:
                 updates = await telegram_call(client, "getUpdates", payload)
                 for update in updates or []:
                     update_id = update.get("update_id")
-                    if isinstance(update_id, int):
+                    if not AFFILIATES_ENABLED and isinstance(update_id, int):
                         offset = update_id + 1
 
                     if "business_connection" in update:
@@ -488,8 +515,15 @@ async def run() -> None:
                         )
                         try:
                             await process_business_message(client, update)
-                        except Exception:
+                        except Exception as error:
+                            if AFFILIATES_ENABLED and not isinstance(
+                                error, (httpx.HTTPError, APIError, AffiliateRPCError)
+                            ):
+                                raise
                             logger.exception("No se pudo procesar una actualización de Business.")
+                            if AFFILIATES_ENABLED:
+                                await asyncio.sleep(POLL_RETRY_SECONDS)
+                                break
                             try:
                                 await send_report(
                                     client,
@@ -503,6 +537,8 @@ async def run() -> None:
                             update_id,
                             sorted(update.keys()),
                         )
+                    if AFFILIATES_ENABLED and isinstance(update_id, int):
+                        offset = update_id + 1
             except (httpx.HTTPError, APIError):
                 logger.exception("Error consultando Telegram; se reintentará.")
                 await asyncio.sleep(POLL_RETRY_SECONDS)
